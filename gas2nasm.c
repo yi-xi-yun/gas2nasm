@@ -1,5 +1,5 @@
 /*	gas2nasm.c
-	Copyright(C) 2004 H.Kawai, 2026 yi_xi_yun. All rights reserved.
+	Copyright(C) 2004 H.Kawai, 2026~2027 yi_xi_yun. All rights reserved.
 */
 
 #include <windows.h>
@@ -21,6 +21,7 @@ static UCHAR *dest0_, *dest1_;
 #define FLAG_e		7
 #define FLAG_no_extern	8
 #define FLAG_i		9
+#define FLAG_m      10
 
 #define	NL			"\r\n"
 #define	LEN_NL		2
@@ -35,7 +36,8 @@ struct STR_FLAGS {
 };
 
 struct stack_alloc {
-	UCHAR ibuf[8 * 1024 * 1024];	
+	UCHAR ibuf[8 * 1024 * 1024];
+	UCHAR pbuf[8 * 1024 * 1024]; //64位预处理用	
 	UCHAR filename[1000];
 	UCHAR obuf[8 * 1024 * 1024];
 	UCHAR for_align[16];
@@ -47,6 +49,13 @@ static void errout_s_NL(UCHAR *s, UCHAR *t);
 static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, struct STR_FLAGS flags);
 unsigned int GO_strlen(const UCHAR *s);
 
+static UCHAR auto_detect_mode(UCHAR *src0, UCHAR *src1);
+static UCHAR *preprocess(UCHAR *src0, UCHAR *src1, UCHAR *dst);
+
+static void convparam32(UCHAR *p, int i);
+static void convparam64(UCHAR *p, int i);
+static void (*convparam)(UCHAR *p, int i);
+
 #define GOLD_write_t	GOLD_write_b
 #define GOLD_exit		ExitProcess
 
@@ -55,7 +64,7 @@ static char errflag = 0;
 
 static UCHAR *param_p[6];
 
-static const char *VERSION="gas2nasm" NL "Copyright(C) 2004 H.Kawai, 2026 yi_xi_yun." NL;
+static const char *VERSION="gas2nasm 1.0 (20270101)" NL "Copyright(C) 2004 H.Kawai, 2027 yi_xi_yun." NL;
 
 static const char *USAGE=	"Usage: gas2nasm [options] input.s [output.asm]" NL
 							"       gas2nasm [options] -o output.asm input.s" NL
@@ -63,16 +72,17 @@ static const char *USAGE=	"Usage: gas2nasm [options] input.s [output.asm]" NL
 							"  -h          Display this information." NL
 					        "  -v          Display version information." NL
 					        "  -o <file>   Place the output into <file>." NL
-					        "  -a          Ignore .balign 2 in SECTION .text." NL
-					        "  -t<N>       Align SECTION .text to N bytes after the header." NL
-					        "  -d<N>       Align SECTION .data to N bytes after the header." NL
-					        "  -b<N>       Align SECTION .bss  to N bytes after the header." NL
-					        "  -T<N>       Replace [SECTION .text] with [SECTION .text align=N]." NL
-					        "  -D<N>       Replace [SECTION .data] with [SECTION .data align=N]." NL
-					        "  -B<N>       Replace [SECTION .bss]  with [SECTION .bss  align=N]." NL
-					        "  -e          Expand _lib_execcmd (dedicated to OSASK)." NL
+		//			        "  -a          Ignore .balign 2 in SECTION .text." NL
+		//			        "  -t<N>       Align SECTION .text to N bytes after the header." NL
+		//			        "  -d<N>       Align SECTION .data to N bytes after the header." NL
+		//			        "  -b<N>       Align SECTION .bss  to N bytes after the header." NL
+		//			        "  -T<N>       Replace [SECTION .text] with [SECTION .text align=N]." NL
+		//			        "  -D<N>       Replace [SECTION .data] with [SECTION .data align=N]." NL
+		//			        "  -B<N>       Replace [SECTION .bss]  with [SECTION .bss  align=N]." NL
+		//			        "  -e          Expand _lib_execcmd (dedicated to OSASK)." NL
 					        "  -no-extern  Remove EXTERN directives." NL
-							"  -i          Inline-expand libc calls to remove library dependencies." NL;
+							"  -i          Inline-expand libc calls to remove library dependencies. (dedicated to 32-bit mode)" NL
+							"  -m<32/64>   Select output file format as 32-bit mode or 64-bit mode." NL;
 
 int inline_counter;
         
@@ -118,7 +128,7 @@ int main(int argc, char **argv){
 	UCHAR *files[2];
 	const char *output_arg = NULL;
 
-	for (j = 0; j < 8; j++)
+	for (j = 0; j < 16; j++)
 		flags.opt[j] = 0;
 
 	/* 参数解析 */
@@ -199,6 +209,18 @@ int main(int argc, char **argv){
 					}
 					break;
 				}
+				case 'm':
+					if(strcmp(p,"m32")==0){
+						flags.opt[FLAG_m]=32;
+						p++;
+						goto next;
+					}
+					if(strcmp(p,"m64")==0){
+						flags.opt[FLAG_m]=64;
+						p++;
+						goto next;			
+					}
+					usage_error("unknown option");
 				case 'n':
 					if(strcmp(p,"no-extern")==0){
 						flags.opt[FLAG_no_extern]=1;
@@ -246,9 +268,27 @@ next:
 		fprintf(stdout, "gas2nasm: warning: no newline at end of file" NL);
 		*src1++=0x0d; *src1++=0x0a;
 	}
-	 
+	/* 位数自动检测 */
+	if(flags.opt[FLAG_m]==0){
+		flags.opt[FLAG_m]=auto_detect_mode(pwork->ibuf, src1);
+		fprintf(stdout, "gas2nasm: warning: bits information not specified; auto-detected: %d-bit" NL, flags.opt[FLAG_m]);
+	}
+	if(flags.opt[FLAG_m]==64 && flags.opt[FLAG_i]==1){
+		flags.opt[FLAG_i]=0;
+		fprintf(stdout, "gas2nasm: warning: option -i ignored in 64-bit mode" NL);
+	}
 	
-	src1 = convmain(pwork->ibuf, src1, pwork->obuf, pwork->obuf + sizeof (pwork->obuf), flags);
+	/* 调用convmain */
+	if(flags.opt[FLAG_m]==64){
+		convparam=convparam64;
+		UCHAR *pre1 = preprocess(pwork->ibuf, src1, pwork->pbuf);
+		src1 = convmain(pwork->pbuf, pre1, pwork->obuf, pwork->obuf + sizeof (pwork->obuf), flags);
+	}
+	else if(flags.opt[FLAG_m]==32){
+		convparam=convparam32;
+		src1 = convmain(pwork->ibuf, src1, pwork->obuf, pwork->obuf + sizeof (pwork->obuf), flags);
+	}
+	
 	if (src1 == NULL)
 		errout("output filebuf over!" NL);
 	if (GOLD_write_t(outfilename, src1 - pwork->obuf, pwork->obuf))
@@ -256,6 +296,66 @@ next:
 
 	return errflag;	
 }
+
+/*自动位数检测*/
+static UCHAR auto_detect_mode(UCHAR *src0, UCHAR *src1){
+	UCHAR *p=src0;
+	while(p<src1){
+		if (strncmp(p,"pushl",5)==0 || strncmp(p,"popl",4)==0 || strncmp(p,"pushal",6)==0 || strncmp(p,"popal",5)==0 ||
+			strncmp(p,"call\t*%e",8)==0){
+			return 32;
+		}
+		if (strncmp(p,"%rax",4) ==0 || strncmp(p,"%rbx",4)==0 || strncmp(p,"%rcx",4) ==0 || strncmp(p,"%rdx",4)==0 ||
+		    strncmp(p,"%rsi",4) ==0 || strncmp(p,"%rdi",4)==0 || strncmp(p,"%rbp",4) ==0 || strncmp(p,"%rsp",4)==0 ||
+			strncmp(p,"%rip",4) ==0 || strncmp(p,"%r8",3) ==0 || strncmp(p,"%r10",4) ==0 || strncmp(p,"%r11",4)==0 ||
+			strncmp(p,"%r12",4) ==0 || strncmp(p,"%r13",4)==0 || strncmp(p,"%r14",4) ==0 || strncmp(p,"%r15",4)==0 ||
+			strncmp(p,"pushq",5)==0 || strncmp(p,"popq",4)==0 ){
+			return 64;
+		}
+		p++;
+	}
+	return 32;
+}
+
+// 64位下，GCC生成句点开头的标签，这与nasm的本地标签不兼容，作替换 
+static int is_sym_start(UCHAR c){
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+static UCHAR *preprocess(UCHAR *src0, UCHAR *src1, UCHAR *dst){
+	UCHAR *p = src0, *d = dst;
+	while (p < src1) {
+		if (*p == '"') {
+			*d++ = *p++;
+			while (p < src1 && *p != '"') {
+				if (*p == '\\' && p + 1 < src1)
+					*d++ = *p++;
+				*d++ = *p++;
+			}
+			if (p < src1) *d++ = *p++;
+			continue;
+		}
+		if (p + 2 < src1 && p[0] == '.' && p[1] == 'L' &&
+		    ((p[2] >= '0' && p[2] <= '9') || (p[2] >= 'A' && p[2] <= 'Z'))) {
+			if (d == dst || !is_sym_start(d[-1])) {
+				memcpy(d, "__L__", 5);
+				d += 5;
+				p += 2;
+				continue;
+			}
+		}
+		if (p + 8 <= src1 && memcmp(p, ".refptr.", 8) == 0) {
+			if (d == dst || !is_sym_start(d[-1])) {
+				memcpy(d, "__refptr__", 10);
+				d += 10;
+				p += 8;
+				continue;
+			}
+		}
+		*d++ = *p++;
+	}
+	return d;
+}
+
 
 
 static void output(UINT l, UCHAR *s)
@@ -359,9 +459,8 @@ unsigned int GO_strlen(const UCHAR *s)
 }
 
 /* 被各个 gas2nask 变体包含 */
-/*		Copyright(C) 2004 H.Kawai, 2026 yi_xi_yun.   (KL-01) */
+/*		Copyright(C) 2004 H.Kawai, 2026~2027 yi_xi_yun.   (KL-01) */
 static UCHAR *checkparam(UCHAR *p);
-static void convparam(UCHAR *p, int i);
 
 static UCHAR *skipspace(UCHAR *p)
 {
@@ -463,7 +562,6 @@ static int is_seg_prefix(UCHAR *p){
 }
 
 /*NEW: -i选项下，C库函数的内联展开*/
-/*支持strlen/strcpy/strcmp/strcat/memcpy/memset*/
 static void inline_strlen(void){
 	int id = inline_counter++;
 	outputf("\tMOV ECX,[ESP]" NL);
@@ -579,7 +677,123 @@ static void inline_memset(void){
 	outputf("\tPOP EDI" NL);
 	outputf("\tMOV EAX,[ESP]" NL);
 }
+static void inline_memmove(void){
+	int id = inline_counter++;
+	outputf("\tPUSH ESI" NL);
+	outputf("\tPUSH EDI" NL);
+	outputf("\tMOV EAX,[ESP+8]" NL);
+	outputf("\tMOV ECX,[ESP+12]" NL);
+	outputf("\tMOV EDX,[ESP+16]" NL);
+	outputf("\tTEST EDX,EDX" NL);
+	outputf("\tJZ .Lmemmove_%d_done" NL, id);
+	outputf("\tCMP EAX,ECX" NL);
+	outputf("\tJBE .Lmemmove_%d_fwd" NL, id);
+	outputf("\tMOV ESI,ECX" NL);
+	outputf("\tADD ESI,EDX" NL);
+	outputf("\tCMP EAX,ESI" NL);
+	outputf("\tJAE .Lmemmove_%d_fwd" NL, id);
+	outputf("\tLEA ESI,[ECX+EDX-1]" NL);
+	outputf("\tLEA EDI,[EAX+EDX-1]" NL);
+	outputf("\tMOV ECX,EDX" NL);
+	outputf("\tSTD" NL);
+	outputf("\tREP MOVSB" NL);
+	outputf("\tCLD" NL);
+	outputf("\tJMP .Lmemmove_%d_done" NL, id);
+	outputf(".Lmemmove_%d_fwd:" NL, id);
+	outputf("\tMOV ESI,ECX" NL);
+	outputf("\tMOV EDI,EAX" NL);
+	outputf("\tMOV ECX,EDX" NL);
+	outputf("\tSHR ECX,2" NL);
+	outputf("\tREP MOVSD" NL);
+	outputf("\tMOV ECX,EDX" NL);
+	outputf("\tAND ECX,3" NL);
+	outputf("\tREP MOVSB" NL);
+	outputf(".Lmemmove_%d_done:" NL, id);
+	outputf("\tPOP EDI" NL);
+	outputf("\tPOP ESI" NL);
+	outputf("\tMOV EAX,[ESP]" NL);
+}
+static void inline_memcmp(void){
+	int id = inline_counter++;
+	outputf("\tPUSH EBX" NL);
+	outputf("\tMOV EDX,[ESP+4]" NL);
+	outputf("\tMOV ECX,[ESP+8]" NL);
+	outputf("\tMOV EBX,[ESP+12]" NL);
+	outputf("\tTEST EBX,EBX" NL);
+	outputf("\tJZ .Lmemcmp_%d_eq" NL, id);
+	outputf(".Lmemcmp_%d_loop:" NL, id);
+	outputf("\tMOV AL,[EDX]" NL);
+	outputf("\tMOV AH,[ECX]" NL);
+	outputf("\tCMP AL,AH" NL);
+	outputf("\tJNE .Lmemcmp_%d_diff" NL, id);
+	outputf("\tINC EDX" NL);
+	outputf("\tINC ECX" NL);
+	outputf("\tDEC EBX" NL);
+	outputf("\tJNZ .Lmemcmp_%d_loop" NL, id);
+	outputf(".Lmemcmp_%d_eq:" NL, id);
+	outputf("\tXOR EAX,EAX" NL);
+	outputf("\tPOP EBX" NL);
+	outputf("\tJMP .Lmemcmp_%d_done" NL, id);
+	outputf(".Lmemcmp_%d_diff:" NL, id);
+	outputf("\tMOVZX EDX,AL" NL);
+	outputf("\tMOVZX ECX,AH" NL);
+	outputf("\tMOV EAX,EDX" NL);
+	outputf("\tSUB EAX,ECX" NL);
+	outputf("\tPOP EBX" NL);
+	outputf(".Lmemcmp_%d_done:" NL, id);
+}
+static void inline_udivdi3_sub(char flag){
+	int id = inline_counter++;
+	outputf("\tPUSH EBX" NL);
+	outputf("\tPUSH ESI" NL);
+	outputf("\tPUSH EDI" NL);
+	outputf("\tPUSH EBP" NL);
+	outputf("\tMOV ESI,[ESP+16]" NL);
+	outputf("\tMOV EDI,[ESP+20]" NL);
+	outputf("\tXOR EAX,EAX" NL);     
+	outputf("\tXOR EDX,EDX" NL);     
+	outputf("\tXOR EBX,EBX" NL);     
+	outputf("\tXOR ECX,ECX" NL);     
+	outputf("\tMOV EBP,64" NL);
+	outputf(".Ldivdi3_%d_loop:" NL, id);
+	outputf("\tSHL EBX,1" NL);
+	outputf("\tRCL ECX,1" NL);
+	outputf("\tSHL ESI,1" NL);
+	outputf("\tRCL EDI,1" NL);
+	outputf("\tADC EBX,0" NL);
+	outputf("\tSHL EAX,1" NL);
+	outputf("\tRCL EDX,1" NL);
+	outputf("\tCMP ECX,[ESP+28]" NL);
+	outputf("\tJB .Ldivdi3_%d_nosub" NL, id);
+	outputf("\tJA .Ldivdi3_%d_dosub" NL, id);
+	outputf("\tCMP EBX,[ESP+24]" NL);
+	outputf("\tJB .Ldivdi3_%d_nosub" NL, id);
+	outputf(".Ldivdi3_%d_dosub:" NL, id);
+	outputf("\tSUB EBX,[ESP+24]" NL);
+	outputf("\tSBB ECX,[ESP+28]" NL);
+	outputf("\tOR EAX,1" NL);
+	outputf("\tJMP .Ldivdi3_%d_next" NL, id);
+	outputf(".Ldivdi3_%d_nosub:" NL, id);
+	outputf(".Ldivdi3_%d_next:" NL, id);
+	outputf("\tDEC EBP" NL);
+	outputf("\tJNZ .Ldivdi3_%d_loop" NL, id);
+	if (flag) {
+		outputf("\tMOV EAX,EBX" NL);
+		outputf("\tMOV EDX,ECX" NL);
+	}
+	outputf("\tPOP EBP" NL);
+	outputf("\tPOP EDI" NL);
+	outputf("\tPOP ESI" NL);
+	outputf("\tPOP EBX" NL);
+}
 
+static void inline_udivdi3(void){
+	inline_udivdi3_sub(0);
+}
+
+static void inline_umoddi3(void){
+	inline_udivdi3_sub(1);
+}
 
 
 
@@ -587,7 +801,7 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 {
 	UCHAR *p, *q, *r, *s, *t;
 	UCHAR intext = 0, c, flag, flag1, flag2;
-	/*update:扩充指令表*/
+	// 指令表
 	static UCHAR no_params[][32] = {
 		"cld     CLD",
 		"cltd    CDQ",
@@ -616,19 +830,10 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"scasb   SCASB",
 		"stosb   STOSB",
 		"stosl   STOSD",
-		/*以下新增*/
 		"nop     NOP",
 		"lahf    LAHF",  
 		"xlat    XLAT",
 		"xlatb   XLATB",
-		"pushad  PUSHAD",
-		"pushal  PUSHAD",
-		"popad   POPAD",
-		"popal   POPAD",
-		"pushfd  PUSHFD",
-		"pushfl  PUSHFD",
-		"popfd   POPFD",
-		"popfl   POPFD",
 		"lodsb   LODSB",
 		"lodsl   LODSD",
 		"scasl   SCASD",
@@ -638,9 +843,19 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"scasw   SCASW",
 		"cmpsw   CMPSW",
 		"lodsw   LODSW",
-		/*到此结束*/
+		"cltq    CDQE",
+		"cqto    CQO",
+		"cmpsq   CMPSQ",
+		"movsq   MOVSQ",
+		"stosq   STOSQ",
+		"lodsq   LODSQ",
+		"scasq   SCASQ",
+		"pushfq  PUSHFQ",
+		"popfq   POPFQ",
+		"retq    RET",
 		"\0"
 	};
+	
 	static UCHAR one_param[][32] = {
 		"0call    CALL",
 		"1decb    DEC",
@@ -709,10 +924,8 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"0jns     JNS",
 		"0jp      JP",
 		"0js      JS",
-		/*以下新增*/
 		"0jo      JO",
 		"0jno     JNO",
-		/*部分版本的GCC会生成如下命令，意思和上面等价*/
 		"0jc      JB",
 		"0jnc     JAE",
 		"0jz      JE",
@@ -728,7 +941,6 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"0jnl     JGE",
 		"0jnle    JG",
 		"0jecxz   JECXZ",
-		/*到此结束*/ 
 		"0loop    LOOP",
 		"1mulb    MUL",
 		"4mull    MUL",
@@ -756,10 +968,8 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"1setns   SETNS",
 		"1sets    SETS",
 		"1setp    SETP",
-		/*以下新增*/
 		"1seto    SETO",
 		"1setno   SETNO",
-		/*部分版本的GCC会生成如下命令，意思和上面等价*/
 		"1setc    SETB",
 		"1setnc   SETAE",
 		"1setz    SETE",
@@ -773,8 +983,7 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"1setng   SETLE",
 		"1setnge  SETL",
 		"1setnl   SETGE",
-		"1setnle  SETG",	
-		/*其他重要指令*/
+		"1setnle  SETG",
 		"4bswap  BSWAP",
 		"4bswapl BSWAP",
 		"2pushw  PUSH",
@@ -785,9 +994,21 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"0loopnz LOOPNE",
 		"0jcxz   JCXZ",
 		"8cmpxchg8b CMPXCHG8B",
-		/*到此结束*/
+		"8decq    DEC",
+		"8divq    DIV",
+		"8idivq   IDIV",
+		"8imulq   IMUL",
+		"8incq    INC",
+		"8mulq    MUL",
+		"8negq    NEG",
+		"8notq    NOT",
+		"8popq    POP",
+		"8pushq   PUSH",
+		"8bswapq  BSWAP",
+		"0jrcxz   JRCXZ",
 		"\0"
 	};
+	
 	static UCHAR one_shifts[][32] = {
 		"1salb    SAL",
 		"4sall    SAL",
@@ -798,8 +1019,12 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"1shrb    SHR",
 		"4shrl    SHR",
 		"2shrw    SHR",
+		"8salq    SAL",
+		"8sarq    SAR",
+		"8shrq    SHR",
 		"\0"
 	};
+	
 	static UCHAR two_params[][32] = {
 		"1addb    ADD",
 		"4addl    ADD",
@@ -864,7 +1089,6 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"1xorb    XOR",
 		"4xorl    XOR",
 		"2xorw    XOR",
-		/*以下新增*/
 		"2btw    BT",
 		"4btl    BT",
 		"2btsw   BTS",
@@ -894,7 +1118,6 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"3movups  MOVUPS",
 		"3movdqa  MOVDQA",
 		"3movdqu  MOVDQU",
-		/*CMOVcc系列*/
 		"4cmovol  CMOVO",
 		"4cmovnol CMOVNO",
 		"4cmovbl  CMOVB",
@@ -925,53 +1148,111 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		"4cmovnll  CMOVGE",
 		"4cmovngl  CMOVLE",
 		"4cmovnlel CMOVG",
-		/*GCC也可能这么输出*/
-		"4cmovo  CMOVO",
-		"4cmovno CMOVNO",
-		"4cmovb  CMOVB",
-		"4cmovae CMOVAE",
-		"4cmove  CMOVE",
-		"4cmovne CMOVNE",
-		"4cmovbe CMOVBE",
-		"4cmova  CMOVA",
-		"4cmovs  CMOVS",
-		"4cmovns CMOVNS",
-		"4cmovp   CMOVP",
-		"4cmovnp  CMOVNP",
-		"4cmovl   CMOVL",
-		"4cmovge  CMOVGE",
-		"4cmovle  CMOVLE",
-		"4cmovg   CMOVG",	
-		"4cmovc   CMOVB",
-		"4cmovnc  CMOVAE",
-		"4cmovz   CMOVE",
-		"4cmovnz  CMOVNE",
-		"4cmovna  CMOVBE",
-		"4cmovnae  CMOVB",
-		"4cmovnb   CMOVAE",
-		"4cmovnbe  CMOVA",
-		"4cmovpe   CMOVP",
-		"4cmovpo   CMOVNP",
-		"4cmovnge  CMOVL",
-		"4cmovnl   CMOVGE",
-		"4cmovng   CMOVLE",
-		"4cmovnle  CMOVG",	
-		/*到此结束*/
+		"8addq    ADD",
+		"8adcq    ADC",
+		"8andq    AND",
+		"8cmpq    CMP",
+		"8movq    MOV",
+		"8orq     OR",
+		"8sbbq    SBB",
+		"8shlq    SHL",
+		"8shrq    SHR",
+		"8sarq    SAR",
+		"8salq    SAL",
+		"8subq    SUB",
+		"8testq   TEST",
+		"8xchgq   XCHG",
+		"8xorq    XOR",
+		"8leaq    LEA",
+		"8imulq   IMUL",
+		"8rolq    ROL",
+		"8rorq    ROR",
+		"8btq     BT",
+		"8btsq    BTS",
+		"8btrq    BTR",
+		"8btcq    BTC",
+		"8xaddq   XADD",
+		"8cmpxchgq CMPXCHG",
+		"1movsbq  MOVSX",
+		"2movswq  MOVSX",
+		"4movslq  MOVSXD",
+		"1movzbq  MOVZX",
+		"2movzwq  MOVZX",
+		"8movabsq MOV",
+		"8cmovoq   CMOVO",
+		"8cmovnoq  CMOVNO",
+		"8cmovbq   CMOVB",
+		"8cmovaeq  CMOVAE",
+		"8cmoveq   CMOVE",
+		"8cmovneq  CMOVNE",
+		"8cmovbeq  CMOVBE",
+		"8cmovaq   CMOVA",
+		"8cmovsq   CMOVS",
+		"8cmovnsq  CMOVNS",
+		"8cmovpq   CMOVP",
+		"8cmovnpq  CMOVNP",
+		"8cmovlq   CMOVL",
+		"8cmovgeq  CMOVGE",
+		"8cmovleq  CMOVLE",
+		"8cmovgq   CMOVG",
+		"8cmovcq   CMOVB",
+		"8cmovncq  CMOVAE",
+		"8cmovzq   CMOVE",
+		"8cmovnzq  CMOVNE",
+		"8cmovnaq  CMOVBE",
+		"8cmovnaeq CMOVB",
+		"8cmovnbq  CMOVAE",
+		"8cmovnbeq CMOVA",
+		"8cmovpeq  CMOVP",
+		"8cmovpoq  CMOVNP",
+		"8cmovngeq CMOVL",
+		"8cmovnlq  CMOVGE",
+		"8cmovngq  CMOVLE",
+		"8cmovnleq CMOVG",
+		"3cmovo    CMOVO",
+		"3cmovno   CMOVNO",
+		"3cmovb    CMOVB",
+		"3cmovae   CMOVAE",
+		"3cmove    CMOVE",
+		"3cmovne   CMOVNE",
+		"3cmovbe   CMOVBE",
+		"3cmova    CMOVA",
+		"3cmovs    CMOVS",
+		"3cmovns   CMOVNS",
+		"3cmovp    CMOVP",
+		"3cmovnp   CMOVNP",
+		"3cmovl    CMOVL",
+		"3cmovge   CMOVGE",
+		"3cmovle   CMOVLE",
+		"3cmovg    CMOVG",
+		"3cmovc    CMOVB",
+		"3cmovnc   CMOVAE",
+		"3cmovz    CMOVE",
+		"3cmovnz   CMOVNE",
+		"3cmovna   CMOVBE",
+		"3cmovnae  CMOVB",
+		"3cmovnb   CMOVAE",
+		"3cmovnbe  CMOVA",
+		"3cmovpe   CMOVP",
+		"3cmovpo   CMOVNP",
+		"3cmovnge  CMOVL",
+		"3cmovnl   CMOVGE",
+		"3cmovng   CMOVLE",
+		"3cmovnle  CMOVG",
 		"\0"
 	};
-
 	static UCHAR three_params[][32] = {
 		"4imull   IMUL",
 		"2imulw   IMUL",
-		/*以下新增*/
 		"2shldw   SHLD",
 		"4shldl   SHLD",
 		"2shrdw   SHRD",
 		"4shrdl   SHRD",
-		/*到此结束*/
+		"8imulq   IMUL",
+		"8shldq   SHLD",
+		"8shrdq   SHRD",
 		"\0"
 	};
-
 	static UCHAR fdivfsub[][32] = {
 		"1fdiv    FDIV",
 		"0fdivr   FDIV",
@@ -986,17 +1267,15 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 	dest0_ = dest0;
 	dest1_ = dest1;
 
-	output(sizeof("[BITS 32]")+LEN_NL-1, "[BITS 32]" NL);
-	//update:以下不是标准nasm语法，故删去 
-//	output(16 + LEN_NL, "[FORMAT \"WCOFF\"]" NL);					//从此开始 
-//	output(18 + LEN_NL + 12 + LEN_NL + 10 + LEN_NL + 9 + LEN_NL
-//			/* + 15 + LEN_NL + 15 + LEN_NL */, 
-//		"[INSTRSET \"i486p\"]" NL
-//		"[OPTIMIZE 1]" NL
-//		"[OPTION 1]" NL
-//		"[BITS 32]" NL
-//	);																//到此结束 
+	//位数输出 
+	if(flags.opt[FLAG_m]==32){
+		outputf("[BITS 32]" NL);
+	}
+	else{
+		outputf("[BITS 64]" NL);
+	}
 
+	//段属性对齐（原gas2nask） 
 	if (flags.opt[FLAG_T]) {
 		output(21, "[SECTION .text align=");
 		output(flags.opt[FLAG_T], param_p[FLAG_T]);
@@ -1036,14 +1315,20 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 		errflag = 1;
 		goto no_src;
 	}
-	/* 算法：以 token 为分隔。登记以 _ 开头的 token */
+	
+
+	/*64位处理模式天然兼容32位*/
+	UCHAR prefix;
+	/*避免lock/rep之后的指令名被当作外部符号名，要特殊处理*/
 	r = src0;
 	p = dest0_ + (dest1 - dest0_) / 2;
 	q = p;
 	flag2 = 1;
 	do {
 		r = skipspace(r);
+		if (r >= src1) break;
 		s = seek_token_end(r);
+		prefix = 0;
 		if (r[0] == '.') {
 			if (r[1] == 't' && r[2] == 'e' && r[3] == 'x' && r[4] == 't' && r[5] <= ' ') {
 				flag2 = 1;
@@ -1058,69 +1343,62 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 				goto ext_skip2;
 			}
 			if (r[1] == 's' && r[2] == 'e' && r[3] == 'c' && r[4] == 't' && r[5] == 'i' && r[6] == 'o' && r[7] == 'n' && r[8] <= ' ') {
-				flag2 = 1;	//这里要改成1
+				flag2 = 1;
 				goto ext_skip2;
 			}
-			/*NEW*/
-			/*避免.comm/.lcomm中的内容被识别为外部符号*/
-			/*从此开始*/
 			if ((r[1]=='c' && r[2]=='o' && r[3]=='m' && r[4]=='m' && r[5] <= ' ') ||
 			    (r[1]=='l' && r[2]=='c' && r[3]=='o' && r[4]=='m' && r[5]=='m' && r[6] <= ' ')) {
-			    UCHAR *sym;
-			    int symlen;
-			    if (r[1] == 'c')
-			        sym = skipspace(r + 5);
-			    else
-			        sym = skipspace(r + 6);
-			    if (*sym == '_') {
-			        s=sym;
-					while (*s != ':' && *s != '+' && *s > ' ' && *s != '(' && *s != '#' && *s != '*' && *s != '$' && *s != ')' && *s != 0x22 && *s != ',' && *s != ';' && *s != '-')
-						s++; 
-			        symlen = s - sym;
-			        if (symlen > 0 && symlen <= 255) {
-			            if (q > p) {
-			                t = p;
-			                do {
-			                    t += 2;
-			                    if (t[-2] != symlen) {
+				UCHAR *sym;
+				int symlen;
+				if (r[1] == 'c')
+					sym = skipspace(r + 5);
+				else
+					sym = skipspace(r + 6);
+				if (is_sym_start(*sym)) {
+					UCHAR *ss = sym;
+					while (*ss != ':' && *ss != '+' && *ss > ' ' && *ss != '(' &&
+					       *ss != '#' && *ss != '*' && *ss != '$' && *ss != ')' &&
+					       *ss != 0x22 && *ss != ',' && *ss != ';' && *ss != '-')
+						ss++;
+					symlen = (int)(ss - sym);
+					if (symlen > 0 && symlen <= 255) {
+						if (q > p) {
+							t = p;
+							do {
+								t += 2;
+								if (t[-2] != symlen) {
 			ext_next_common:
-			                        t += t[-2];
-			                        continue;
-			                    }
-			                    for (i = symlen - 1; i >= 0; i--) {
-			                        if (sym[i] != t[i])
-			                            goto ext_next_common;
-			                    }
-			                    t[-1] = 0x01;	//已有记录 
-			                    goto ext_skip2;
-			                } while (t < q);
-			            }
-			            if (q + symlen + 2 > dest1)
-			                goto err;
-			            q[0] = symlen;
-			            q[1] = 0x01;	//新记录 
-			            q += 2;
-			            for (i = 0; i < symlen; i++)
-			                *q++ = sym[i];
-			        }
-			    }
-			    goto ext_skip2;
+									t += t[-2];
+									continue;
+								}
+								for (i = symlen - 1; i >= 0; i--) {
+									if (sym[i] != t[i])
+										goto ext_next_common;
+								}
+								t[-1] = 0x01;
+								goto ext_skip2;
+							} while (t < q);
+						}
+						if (q + symlen + 2 > dest1)
+							goto err;
+						q[0] = (UCHAR)symlen;
+						q[1] = 0x01;
+						q += 2;
+						for (i = 0; i < symlen; i++)
+							*q++ = sym[i];
+					}
+				}
+				goto ext_skip2;
 			}
-			/*到此结束*/
+			goto ext_skip2;
 		}
-		if (r[0] == '#')
-			goto ext_skip2;
-		if (r[0] == '/')
-			goto ext_skip2;
-		if (flag2 == 0)
-			goto ext_skip2;
-		if (s - r != 0 && *s == ':' && *r == '_') {
-			/* 标签定义检测 */
-			if (s - r > 255)
-				goto ext_skip0;
-			c = s - r;
-			if (c == 0)
-				goto ext_skip0;
+		if (r[0] == '#') goto ext_skip2;
+		if (r[0] == '/') goto ext_skip2;
+		if (flag2 == 0) goto ext_skip2;
+
+		if (s - r != 0 && *s == ':' && is_sym_start(*r)) {
+			if (s - r > 255) goto ext_skip0;
+			c = (UCHAR)(s - r);
 			if (q > p) {
 				t = p;
 				do {
@@ -1134,19 +1412,22 @@ static UCHAR *convmain(UCHAR *src0, UCHAR *src1, UCHAR *dest0, UCHAR *dest1, str
 						if (r[i] != t[i])
 							goto ext_next_label2;
 					}
-					t[-1] = 0x01; /* internal */
-					goto ext_skip0; /* 二重登録回避 */
+					t[-1] = 0x01;
+					goto ext_skip0;
 				} while (t < q);
-				if (q + c + 2 > dest1)
-					goto err;
-				q[0] = c; /* len */ 
-				q[1] = 0x01; /* internal */
-				q += 2;
-				do {
-					*q++ = *r++;
-				} while (--c);
 			}
+			if (q + c + 2 > dest1)
+				goto err;
+			q[0] = c;
+			q[1] = 0x01;
+			q += 2;
+			for (i = 0; i < c; i++)
+				*q++ = r[i];
+			goto ext_skip0;
 		}
+
+		if(get_prefix(r, (int)(s-r))) prefix = 1;
+
 ext_skip0:
 		for (;;) {
 			if (*s == 0x22) {
@@ -1158,20 +1439,19 @@ ext_skip0:
 						break;
 				} while (*s != 0x22);
 			}
-			if (*s == ';')
-				break;
-			if (*s == '#')
-				break;
-			if (*s == '\r')
-				break;
-			if (*s == '\n')
-				break;
+			if (*s == ';') break;
+			if (*s == '#') break;
+			if (*s == '\r') break;
+			if (*s == '\n') break;
 			r = skipspace(s + 1);
 			s = seek_token_end(r);
-			if (*r == '_') {
-				if (s - r > 255)
-					goto ext_skip1; /* 太长了 */
-				c = s - r;
+			if (prefix) {
+				prefix = 0;
+				goto ext_skip1;
+			}
+			if (is_sym_start(*r)) {
+				if (s - r > 255) goto ext_skip1;
+				c = (UCHAR)(s - r);
 				if (q > p) {
 					t = p;
 					do {
@@ -1185,46 +1465,45 @@ ext_skip0:
 							if (r[i] != t[i])
 								goto ext_next_label;
 						}
-						goto ext_skip1; /* 二重登録回避 */
+						goto ext_skip1;
 					} while (t < q);
 				}
 				if (q + c + 2 > dest1)
 					goto err;
-				q[0] = c; /* len */ 
-				q[1] = 0; /* external */
+				q[0] = c;
+				q[1] = 0x00;
 				q += 2;
-				do {
-					*q++ = *r++;
-				} while (--c);
+				for (i = 0; i < c; i++)
+					*q++ = r[i];
 			}
 ext_skip1:
 			;
 		}
 ext_skip2:
-		while (*s != '\n')
-			s++;
+		while (*s != '\n') s++;
 		r = s + 1;
 	} while (r < src1);
+
 	if (q > p) {
 		do {
 			p += 2;
 			if (p[-1] == 0x00) {
 				if (dest0_ + 8 + p[-2] + LEN_NL > p)
 					goto err;
-				if(flags.opt[FLAG_no_extern]==1)
+				if (flags.opt[FLAG_no_extern] == 1)
 					goto skip_extern;
-				output(8, "\tEXTERN\t");
-				output(p[-2], p);
-				output(LEN_NL, NL);
+				outputf("\tEXTERN\t%.*s" NL, p[-2], (char*)p);
 			}
 skip_extern:
 			p += p[-2];
 		} while (p < q);
 	}
+	 
 
 
 	/* 一般变换 */
 	flag2 = 1;
+	
 	do {
 		/* 可以假定行尾总是有 '\n' */
 		src0 = skipspace(src0);
@@ -1234,7 +1513,8 @@ skip_extern:
 			if (src0[1] == 'f' && src0[2] == 'i' && src0[3] == 'l' && src0[4] == 'e' && src0[5] <= ' ') {
 				/* .file */
 				//update：跳过，因标准nasm没有[FILE] 
-				goto skip;										//这里之后的部分不会被执行 
+				goto skip;
+				//这里之后的部分不会被.file分支执行，只保留其err_skip和skip的语义 
 				src0 = skipspace(src0 + 5);
 				if (*src0 != 0x22) {
 	err_skip:
@@ -1259,6 +1539,9 @@ skip_extern:
 					src0++;
 				src0++;
 				continue;
+			}
+			if (src0[1] == 's' && src0[2] == 'e' && src0[3] == 'h' && src0[4] == '_') {
+				goto skip;
 			}
 			if (src0[1] == 't' && src0[2] == 'e' && src0[3] == 'x' && src0[4] == 't' && src0[5] <= ' ') {
 				/* .text */
@@ -1515,6 +1798,12 @@ skip_extern:
 				output(4, "\tDW\t");
 				goto dd_dw_db;
 			}
+			if (src0[1] == 'q' && src0[2] == 'u' && src0[3] == 'a' && src0[4] == 'd' && src0[5] <= ' ') {
+				/* .quad */
+				src0 += 5;
+				output(4, "\tDQ\t");
+				goto dd_dw_db;
+			}
 			if (src0[1] == 'a' && src0[2] == 's' && src0[3] == 'c' && src0[4] == 'i' && src0[5] == 'i' && src0[6] <= ' ') {
 				/* .ascii */
 				src0 += 6;
@@ -1670,7 +1959,6 @@ retry:
 			}
 		}
 		/* NEW: C库函数的内联展开*/
-		/*支持strlen/strcpy/strcmp/strcat/memcpy/memset*/
 		if(flags.opt[FLAG_i]){
 			if(r = opcmp("call ", src0)){
 				if(my_strcmp(r, "_strlen")){
@@ -1691,6 +1979,18 @@ retry:
 				if(my_strcmp(r, "_memset")){
 					inline_memset();goto skip;
 				}
+				if(my_strcmp(r, "_memmove")){
+					inline_memmove();goto skip;
+				}
+				if(my_strcmp(r, "_memcmp")){
+					inline_memcmp();goto skip;
+				}
+				if(my_strcmp(r, "___udivdi3")){
+					inline_udivdi3();goto skip;
+				}
+				if(my_strcmp(r, "___umoddi3")){
+					inline_umoddi3();goto skip;
+				}				
 			}
 		}
 		
@@ -1940,13 +2240,11 @@ fin:
 	return p;
 }
 
-static void convparam(UCHAR *p, int i)
+static void convparam32(UCHAR *p, int i)
 {
 	UCHAR c, *q;
 retry:
 	p = skipspace(p);
-	/*NEW*/
-	/*段超越前缀*/
 	if(is_seg_prefix(p)){
 		UCHAR s1 = p[1], s2 = p[2];
 		p += 4;
@@ -2132,3 +2430,231 @@ fin2:
 fin:
 	return;
 }
+
+static void convparam64(UCHAR *p, int i)
+{
+	UCHAR c, *q;
+retry:
+	p = skipspace(p);
+	if(is_seg_prefix(p)){
+		UCHAR s1 = p[1], s2 = p[2];
+		p += 4;
+		if (i == 1)      output(6, "BYTE [");
+		else if (i == 2) output(6, "WORD [");
+		else if (i == 3) output(1, "[");
+		else if (i == 4) output(7, "DWORD [");
+		else if (i == 8) output(7, "QWORD [");
+		else if (i == 9) output(7, "TWORD [");
+		if ('a' <= s1 && s1 <= 'z') s1 -= 32;
+		if ('a' <= s2 && s2 <= 'z') s2 -= 32;
+		output(1, &s1);
+		output(1, &s2);
+		output(1, ":");
+		goto mem2;
+	}
+	if (*p == '%') { /* reg */
+		p = skipspace(p + 1);
+		if (p[0] == 's' && p[1] == 't' && p[2] != '(') {
+			if (dest0_ + 3 >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			p += 2;
+			dest0_[0] = 'S';
+			dest0_[1] = 'T';
+			dest0_[2] = '0';
+			dest0_ += 3;
+		}
+		for (;;) {
+			c = *p++;
+			if (c == ',')
+				goto fin;
+			if (c == ';')
+				goto fin;
+			if (c <= ' ')
+				goto fin;
+			if ('a' <= c && c <= 'z')
+				c += 'A' - 'a';
+			if (c == '(')
+				continue;
+			if (c == ')')
+				continue;
+			if (dest0_ >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			*dest0_++ = c;
+		}
+	}
+	if (*p == '$') { /* imm */
+		p = skipspace(p + 1);
+imm:
+		for (;;) {
+			c = *p++;
+			if (c == ',')
+				goto fin;
+			if (c == ';')
+				goto fin;
+			if (c == '\n')
+				goto fin;
+			if (c == '\r')
+				goto fin;
+			if (dest0_ >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			*dest0_++ = c;
+		}
+	}
+	if (i == 0) { /* call、jmp 等 */
+		i += 8;   /*还有这里不同*/
+		if (*p == '*') {
+			p++;
+			goto retry;
+		}
+		q = p;
+		for (;;) {
+			if (*q == ',')
+				break;
+			if (*q == ';')
+				break;
+			if (*q == '\n')
+				break;
+			if (*q == '(')
+				goto mem;
+			q++;
+		}
+		goto imm;
+	}
+mem:
+	/* mem */
+	{
+		/*如果是RIP相对寻址*/
+		UCHAR offbuf[256];
+		int offlen = 0;
+		UCHAR *qq = p;
+		if (*qq != '(') {
+			do {
+				c = *qq++;
+				if (c == ',') goto mem3;
+				if (c == ';') goto mem3;
+				if (c == '\n') goto mem3;
+				if (c == '\r') goto mem3;
+				if (offlen < 255)
+					offbuf[offlen++] = c;
+			} while (*qq != '(');
+		}
+		qq++;
+		qq = skipspace(qq);
+		if (qq[0] == '%' && qq[1] == 'r' && qq[2] == 'i' && qq[3] == 'p') {
+			UCHAR *r2 = qq + 4;
+			r2 = skipspace(r2);
+			if (*r2 == ')') {
+				if (i == 1)      outputf("BYTE [");
+				else if (i == 2) outputf("WORD [");
+				else if (i == 3) outputf("[");
+				else if (i == 4) outputf("DWORD [");
+				else if (i == 8) outputf("QWORD [");
+				else if (i == 9) outputf("TWORD [");
+				outputf("REL %.*s]", offlen, (char*)offbuf);
+				p = r2 + 1;
+				goto fin;
+			}
+		}
+	}
+mem3:
+	if (i == 1)
+		output(6, "BYTE [");
+	if (i == 2)
+		output(6, "WORD [");
+	if (i == 3)
+		output(1, "[");
+	if (i == 4)
+		output(7, "DWORD [");
+	if (i == 8)
+		output(7, "QWORD [");
+	if (i == 9)
+		output(7, "TWORD [");
+mem2: 
+	c = 0;
+	if (*p != '(') {
+		do {
+			c = *p++;
+			if (c == ',')
+				goto fin2;
+			if (c == ';')
+				goto fin2;
+			if (c == '\n')
+				goto fin2;
+			if (c == '\r')
+				goto fin2;
+			if (dest0_ >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			*dest0_++ = c;
+		} while (*p != '(');
+	}
+	p = skipspace(p + 1);
+	if (*p == '%') { /* base */
+		p = skipspace(p + 1);
+		if (c)
+			output(1, "+");
+		do {
+			c = *p++;
+			if ('a' <= c && c <= 'z')
+				c += 'A' - 'a';
+			if (dest0_ >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			*dest0_++ = c;
+		} while (*p != ',' && *p != ')');
+	}
+	if (*p == ')')
+		goto fin2;
+	p = skipspace(p + 1);
+	if (*p == ')')
+		goto fin2;
+	if (*p == '%') { /* index */
+		p = skipspace(p + 1);
+		if (c)
+			output(1, "+");
+		do {
+			c = *p++;
+			if ('a' <= c && c <= 'z')
+				c += 'A' - 'a';
+			if (dest0_ >= dest1_)
+				dest0_ = NULL;
+			if (dest0_ == NULL)
+				goto fin;
+			*dest0_++ = c;
+		} while (*p != ',' && *p != ')');
+		output(1, "*");
+		c = 1;
+	}
+	if (*p == '1')
+		p = skipspace(p + 1);
+	if (*p == ')') {
+fin3:
+		if (c == 1)
+			output(1, "1");
+		goto fin2;
+	}
+	p = skipspace(p + 1);
+	if (*p == ')')
+		goto fin3;
+	do {
+		if (dest0_ >= dest1_)
+			dest0_ = NULL;
+		if (dest0_ == NULL)
+			goto fin;
+		*dest0_++ = *p++;
+	} while (*p != ')');
+fin2:
+	output(1, "]");
+fin:
+	return;
+}
+
+
