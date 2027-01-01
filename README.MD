@@ -55,7 +55,7 @@ gas2nasm [options] -o output.asm input.s
 :: 32位COFF
 nasm -f win32 file.asm -o file.obj    
 :: 64位COFF
-nasm -f win32 file.asm -o file.obj
+nasm -f win64 file.asm -o file.obj
 :: 纯二进制文件
 nasm -f bin file.asm -o file.bin 
 ```
